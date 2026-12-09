@@ -1,0 +1,211 @@
+name: Build MoonChat v5
+on: [push, workflow_dispatch]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    container:
+      image: devkitpro/devkitppc:latest
+    steps:
+      - name: Generate and Build MoonChat v5
+        run: |
+          export DEVKITPRO=/opt/devkitpro
+          export DEVKITPPC=/opt/devkitpro/devkitPPC
+          mkdir -p src build
+          cat << 'EOF' > src/main.cpp
+          #include <whb/proc.h>
+          #include <vpad/input.h>
+          #include <padscore/wpad.h>
+          #include <coreinit/screen.h>
+          #include <nn/mic.h>
+          #include <malloc.h>
+          #include <cmath>
+
+          static int16_t micBuf[1024] __attribute__((aligned(0x40)));
+          static bool shareToTV = true;
+          static bool gameMode = false;
+          static bool friendHasCursor = false;
+
+          static int kartX = 400, kartY = 300;
+          static int cursorX = 427, cursorY = 240;
+
+          void drawRect(int x0, int y0, int w, int h, uint32_t col, bool bothBufs) {
+              int passes = bothBufs ? 2 : 1;
+              for (int b = 0; b < passes; b++) {
+                  for (int y = y0; y < y0 + h; y++) {
+                      for (int x = x0; x < x0 + w; x++) {
+                          if (x >= 0 && x < 854 && y >= 0 && y < 480)
+                              OSScreenPutPixelEx(SCREEN_DRC, x, y, col);
+                          if (shareToTV && x >= 0 && x < 854 && y >= 0 && y < 480)
+                              OSScreenPutPixelEx(SCREEN_TV, x + 213, y + 120, col);
+                      }
+                  }
+                  if (bothBufs) {
+                      OSScreenFlipBuffersEx(SCREEN_DRC);
+                      if (shareToTV) OSScreenFlipBuffersEx(SCREEN_TV);
+                  }
+              }
+          }
+
+          void drawTrollFace(int cx, int cy) {
+              for (int dy = -36; dy <= 36; dy++)
+                  for (int dx = -44; dx <= 44; dx++)
+                      if ((dx*dx)*16 + (dy*dy)*24 <= 30000)
+                          drawRect(cx + dx, cy + dy, 1, 1, 0xFFFFFFFF, true);
+              drawRect(cx - 24, cy - 12, 14, 6, 0x000000FF, true);
+              drawRect(cx + 10, cy - 12, 14, 6, 0x000000FF, true);
+              drawRect(cx - 28, cy + 8, 56, 14, 0x000000FF, true);
+              for (int tx = -24; tx <= 20; tx += 8)
+                  drawRect(cx + tx, cy + 10, 5, 10, 0xFFFFFFFF, true);
+          }
+
+          void drawChatUI(bool micOk) {
+              for (int b = 0; b < 2; b++) {
+                  OSScreenClearBufferEx(SCREEN_TV, 0x009AC7FF);
+                  OSScreenClearBufferEx(SCREEN_DRC, 0x009AC7FF);
+                  OSScreenPutFontEx(SCREEN_TV, 2, 1, "=== THE OFFICIAL M00N CHAT (TV) ===");
+                  OSScreenPutFontEx(SCREEN_TV, 2, 2, shareToTV ? "SCREEN SHARE: LIVE" : "SCREEN SHARE: OFF (Press Y)");
+                  OSScreenPutFontEx(SCREEN_DRC, 2, 1, "=== THE OFFICIAL M00N CHAT v5 ===");
+                  OSScreenPutFontEx(SCREEN_DRC, 2, 2, micOk ? "MIC: DETECTED | CAM: STANDBY" : "MIC: NOT FOUND | CAM: STANDBY");
+                  OSScreenPutFontEx(SCREEN_DRC, 2, 3, "Touch=Doodle | A=Troll | B=M00N Kart | Y=Share | X=Clear");
+                  OSScreenFlipBuffersEx(SCREEN_TV);
+                  OSScreenFlipBuffersEx(SCREEN_DRC);
+              }
+          }
+
+          int main(int argc, char **argv) {
+              WHBProcInit();
+              VPADInit();
+              WPADInit();
+              OSScreenInit();
+              void *t = memalign(0x100, OSScreenGetBufferSizeEx(SCREEN_TV));
+              void *d = memalign(0x100, OSScreenGetBufferSizeEx(SCREEN_DRC));
+              OSScreenSetBufferEx(SCREEN_TV, t);
+              OSScreenSetBufferEx(SCREEN_DRC, d);
+              OSScreenEnableEx(SCREEN_TV, TRUE);
+              OSScreenEnableEx(SCREEN_DRC, TRUE);
+
+              MICStatus micErr;
+              MICHandle mic = MICInit(MIC_INSTANCE_0, nullptr, 0, &micErr);
+              bool micOk = (mic != nullptr && micErr == MIC_STATUS_OK);
+              if (micOk) {
+                  MICSetDataCallback(mic, nullptr, nullptr);
+                  MICOpen(mic);
+              }
+
+              drawChatUI(micOk);
+
+              VPADStatus vpad;
+              VPADReadError err;
+              VPADTouchData tp;
+              KPADStatus kpad;
+              KPADReadError kerr;
+
+              while (WHBProcIsRunning()) {
+                  VPADRead(VPAD_CHAN_0, &vpad, 1, &err);
+                  KPADReadEx(WPAD_CHAN_0, &kpad, 1, &kerr);
+
+                  if (err == VPAD_READ_SUCCESS) {
+                      if (vpad.trigger & VPAD_BUTTON_B) {
+                          gameMode = !gameMode;
+                          if (!gameMode) drawChatUI(micOk);
+                      }
+                      if (vpad.trigger & VPAD_BUTTON_Y) {
+                          shareToTV = !shareToTV;
+                          if (!gameMode) drawChatUI(micOk);
+                      }
+                      if (vpad.trigger & VPAD_BUTTON_PLUS) {
+                          friendHasCursor = !friendHasCursor;
+                      }
+
+                      if (!gameMode) {
+                          if (vpad.trigger & VPAD_BUTTON_X) drawChatUI(micOk);
+                          if (vpad.trigger & VPAD_BUTTON_A) drawTrollFace(427, 250);
+                          if (vpad.tpNormal.touched) {
+                              VPADGetTPCalibratedPoint(VPAD_CHAN_0, &tp, &vpad.tpNormal);
+                              int x = (tp.x * 854) / 1280;
+                              int y = (tp.y * 480) / 720;
+                              drawRect(x - 2, y - 2, 5, 5, 0xFFFFFFFF, true);
+                          }
+                      } else {
+                          int spd = (vpad.hold & VPAD_BUTTON_A) ? 9 : 5;
+                          if (!friendHasCursor) {
+                              if (vpad.hold & VPAD_BUTTON_LEFT)  kartX -= spd;
+                              if (vpad.hold & VPAD_BUTTON_RIGHT) kartX += spd;
+                              if (vpad.hold & VPAD_BUTTON_UP)    kartY -= spd;
+                              if (vpad.hold & VPAD_BUTTON_DOWN)  kartY += spd;
+                          } else if (kerr == KPAD_READ_SUCCESS) {
+                              if (kpad.hold & WPAD_BUTTON_LEFT)  kartX -= spd;
+                              if (kpad.hold & WPAD_BUTTON_RIGHT) kartX += spd;
+                              if (kpad.hold & WPAD_BUTTON_UP)    kartY -= spd;
+                              if (kpad.hold & WPAD_BUTTON_DOWN)  kartY += spd;
+                          }
+                          if (kartX < 40) kartX = 40; if (kartX > 780) kartX = 780;
+                          if (kartY < 80) kartY = 80; if (kartY > 420) kartY = 420;
+
+                          OSScreenClearBufferEx(SCREEN_DRC, 0x222222FF);
+                          if (shareToTV) OSScreenClearBufferEx(SCREEN_TV, 0x222222FF);
+
+                          drawRect(30, 70, 794, 10, 0xFFFFFFFF, false);
+                          drawRect(30, 450, 794, 10, 0xFFFFFFFF, false);
+                          drawRect(kartX, kartY, 36, 22, 0xFF2222FF, false);
+                          drawRect(kartX + 6, kartY - 4, 8, 28, 0x111111FF, false);
+                          drawRect(kartX + 22, kartY - 4, 8, 28, 0x111111FF, false);
+
+                          if (vpad.tpNormal.touched) {
+                              VPADGetTPCalibratedPoint(VPAD_CHAN_0, &tp, &vpad.tpNormal);
+                              cursorX = (tp.x * 854) / 1280;
+                              cursorY = (tp.y * 480) / 720;
+                          }
+                          drawRect(cursorX, cursorY, 10, 10, friendHasCursor ? 0x22FF66FF : 0xFACC15FF, false);
+
+                          OSScreenPutFontEx(SCREEN_DRC, 2, 1, "M00N KART MINI-GAME | D-Pad=Drive | A=Boost | +=Give Cursor | B=Back");
+                          OSScreenPutFontEx(SCREEN_DRC, 2, 2, friendHasCursor ? "CONTROL: FRIEND (Wii Remote)" : "CONTROL: YOU (GamePad)");
+                          if (shareToTV) OSScreenPutFontEx(SCREEN_TV, 2, 1, "M00N KART - LIVE SCREEN SHARE");
+
+                          OSScreenFlipBuffersEx(SCREEN_DRC);
+                          if (shareToTV) OSScreenFlipBuffersEx(SCREEN_TV);
+                      }
+                  }
+
+                  if (!gameMode) {
+                      int level = 0;
+                      if (micOk) {
+                          uint32_t readSamples = MICReadAudioData(mic, micBuf, 512);
+                          for (uint32_t i = 0; i < readSamples; i++) {
+                              int v = std::abs((int)micBuf[i]) / 200;
+                              if (v > level) level = v;
+                          }
+                          if (level > 160) level = 160;
+                      }
+                      drawRect(660, 20, 160, 14, 0x004466FF, true);
+                      if (level > 0) drawRect(660, 20, level, 14, 0x22FF66FF, true);
+                  }
+              }
+
+              if (micOk) { MICClose(mic); MICUninit(mic); }
+              WPADShutdown();
+              free(t);
+              free(d);
+              OSScreenShutdown();
+              WHBProcShutdown();
+              return 0;
+          }
+          EOF
+
+          cat << 'EOF' > CMakeLists.txt
+          cmake_minimum_required(VERSION 3.13)
+          project(MoonChat CXX)
+          include("${DEVKITPRO}/wut/share/wut.cmake" REQUIRED)
+          add_executable(MoonChat src/main.cpp)
+          target_link_libraries(MoonChat wut)
+          wut_create_rpx(MoonChat)
+          wut_create_wuhb(MoonChat NAME "THE OFFICIAL M00N CHAT" SHORTNAME "M00N CHAT" AUTHOR "M00N")
+          EOF
+
+          cd build && /opt/devkitpro/portlibs/wiiu/bin/powerpc-eabi-cmake .. && make
+
+      - name: Upload WUHB
+        uses: actions/upload-artifact@v4
+        with:
+          name: MoonChat-wuhb
+          path: build/MoonChat.wuhb
